@@ -109,31 +109,32 @@ export function CompressedSpring({
     const roomEnv = new RoomEnvironment();
     const envTarget = pmremGenerator.fromScene(roomEnv, 0.04);
     scene.environment = envTarget.texture;
-    scene.environmentIntensity = 0.30;
+    scene.environmentIntensity = 0.24;
 
     // Warm-plum ground bounce mimics Redshift's rosy crevice inter-reflection
-    const hemiLight = new THREE.HemisphereLight('#FFFFFF', '#D9C2D6', 0.72);
+    const hemiLight = new THREE.HemisphereLight('#FFFFFF', '#C7A9C3', 0.56);
     scene.add(hemiLight);
 
-    const keyLight = new THREE.DirectionalLight('#FFFBF7', 1.28);
-    keyLight.position.set(-4.5, 6.2, 8.5);
+    const keyLight = new THREE.DirectionalLight('#FFF9F3', 1.65);
+    keyLight.position.set(-5.6, 5.8, 6.2);
     keyLight.castShadow = true;
-    keyLight.shadow.mapSize.set(1024, 1024);
+    keyLight.shadow.mapSize.set(2048, 2048);
     keyLight.shadow.camera.near = 2;
-    keyLight.shadow.camera.far = 22;
-    keyLight.shadow.camera.left = -3.8;
-    keyLight.shadow.camera.right = 3.8;
-    keyLight.shadow.camera.top = 4.8;
-    keyLight.shadow.camera.bottom = -4.8;
-    keyLight.shadow.bias = -0.0005;
-    keyLight.shadow.radius = 4.5;
+    keyLight.shadow.camera.far = 20;
+    keyLight.shadow.camera.left = -2.6;
+    keyLight.shadow.camera.right = 2.6;
+    keyLight.shadow.camera.top = 3.8;
+    keyLight.shadow.camera.bottom = -3.8;
+    keyLight.shadow.bias = -0.0002;
+    keyLight.shadow.normalBias = 0.025;
+    keyLight.shadow.radius = 3.5;
     scene.add(keyLight);
 
-    const fillLight = new THREE.DirectionalLight('#F2EFFC', 0.45);
+    const fillLight = new THREE.DirectionalLight('#EDE8FA', 0.28);
     fillLight.position.set(5.5, -2.5, 6.0);
     scene.add(fillLight);
 
-    const rimLight = new THREE.DirectionalLight('#FFEFF4', 0.38);
+    const rimLight = new THREE.DirectionalLight('#FFEFF4', 0.42);
     rimLight.position.set(0.5, 4.0, -7.0);
     scene.add(rimLight);
 
@@ -148,11 +149,11 @@ export function CompressedSpring({
       gtaoPass = new GTAOPass(scene, camera, width, height);
       gtaoPass.output = GTAOPass.OUTPUT.Default;
       gtaoPass.updateGtaoMaterial({
-        radius: 0.34,
-        distanceExponent: 1.8,
-        thickness: 0.9,
-        scale: 1.1,
-        samples: 12,
+        radius: 0.42,
+        distanceExponent: 1.6,
+        thickness: 1.0,
+        scale: 1.35,
+        samples: 16,
         screenSpaceRadius: false,
       });
       gtaoPass.updatePdMaterial({
@@ -163,7 +164,7 @@ export function CompressedSpring({
         rings: 2,
         samples: 12,
       });
-      gtaoPass.blendIntensity = 0.78;
+      gtaoPass.blendIntensity = 0.95;
       composer.addPass(gtaoPass);
 
       const outputPass = new OutputPass();
@@ -239,7 +240,7 @@ export function CompressedSpring({
       teardownSimMeshes();
 
       const specs = buildFlowerSpecs(flowerCount, seed);
-      sim = new CompressedSpringSimulation(specs);
+      sim = new CompressedSpringSimulation(specs, cycleDuration);
 
       map4 = [];
       map5 = [];
@@ -401,7 +402,8 @@ export function CompressedSpring({
 
     const updatePhaseLabel = (elapsed: number) => {
       let next = 'Seed';
-      if (elapsed >= 8.2) next = 'Packed';
+      if (elapsed >= cycleDuration - 1.45) next = 'Reset';
+      else if (elapsed >= 8.2) next = 'Packed';
       else if (elapsed >= 5.5) next = 'Compress';
       else if (elapsed >= 2.2) next = 'Expand';
       else if (elapsed >= 0.6) next = 'Pop';

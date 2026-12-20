@@ -134,18 +134,24 @@ export interface FlowerBodyState {
   spec: FlowerSpec;
   body: RAPIER.RigidBody | null;
   spawned: boolean;
-  /** Visual spring-animated scale multiplier (0 → 1.18 → 1.0) */
+  /** Visual spring-animated scale multiplier */
   scale: number;
+  /** Timestamp when a baby last split out of this flower (for recoil pulse) */
+  lastSplitTime: number;
+  /** Raw physics target transform */
+  targetPos: { x: number; y: number; z: number };
+  targetQuat: { x: number; y: number; z: number; w: number };
+  /** Smoothly interpolated render transform (eliminates frame micro-jitter) */
   position: { x: number; y: number; z: number };
   quaternion: { x: number; y: number; z: number; w: number };
 }
 
-/** Snappy underdamped spring pop-in curve matching Cinema 4D's elastic pop */
+/** Silky explosive spring pop-in curve with smooth settle */
 function springPopScale(age: number): number {
   if (age <= 0) return 0;
-  if (age >= 0.72) return 1;
-  // Energetic popcorn overshoot: peaks ~1.28× around 0.14s, settles crisply
-  const omega = 18.5;
+  if (age >= 0.82) return 1;
+  // Punchy yet velvety overshoot: ~1.30× peak around 0.14s, glides into 1.0
+  const omega = 19.5;
   const zeta = 0.34;
   const decay = Math.exp(-zeta * omega * age);
   const damped = omega * Math.sqrt(1 - zeta * zeta);
@@ -155,6 +161,41 @@ function springPopScale(age: number): number {
       (Math.cos(damped * age) +
         (zeta / Math.sqrt(1 - zeta * zeta)) * Math.sin(damped * age))
   );
+}
+
+/** Smooth recoil pop when a child flower splits right out of this parent */
+function parentSplitPulse(sinceSplit: number): number {
+  if (sinceSplit < 0 || sinceSplit > 0.42) return 1;
+  const t = sinceSplit / 0.42;
+  return 1 + Math.sin(t * Math.PI) * 0.15 * (1 - t);
+}
+
+function smoothSlerpQuat(
+  out: { x: number; y: number; z: number; w: number },
+  target: { x: number; y: number; z: number; w: number },
+  alpha: number
+): void {
+  let dot = out.x * target.x + out.y * target.y + out.z * target.z + out.w * target.w;
+  let tx = target.x;
+  let ty = target.y;
+  let tz = target.z;
+  let tw = target.w;
+  if (dot < 0) {
+    dot = -dot;
+    tx = -tx;
+    ty = -ty;
+    tz = -tz;
+    tw = -tw;
+  }
+  out.x += (tx - out.x) * alpha;
+  out.y += (ty - out.y) * alpha;
+  out.z += (tz - out.z) * alpha;
+  out.w += (tw - out.w) * alpha;
+  const len = Math.hypot(out.x, out.y, out.z, out.w) || 1;
+  out.x /= len;
+  out.y /= len;
+  out.z /= len;
+  out.w /= len;
 }
 
 function easeInOutCubic(t: number): number {
@@ -190,9 +231,11 @@ export class CompressedSpringSimulation {
   private wallHalfD: number = BRICK_BOUNDS.halfD;
   private pointer = { active: false, x: 0, y: 0 };
   private rand: () => number;
+  private cycleDuration: number;
 
-  constructor(specs: FlowerSpec[]) {
+  constructor(specs: FlowerSpec[], cycleDuration = 11.5) {
     this.specs = specs;
+    this.cycleDuration = cycleDuration;
     this.rand = createSeededRandom(specs.length * 1337 + 77);
     // Zero gravity for the underwater popcorn buoyancy feel
     this.world = new RAPIER.World({ x: 0, y: 0, z: 0 });
@@ -203,6 +246,13 @@ export class CompressedSpringSimulation {
       body: null,
       spawned: false,
       scale: 0,
+      lastSplitTime: -10,
+      targetPos: {
+        x: spec.spawnPos[0],
+        y: spec.spawnPos[1],
+        z: spec.spawnPos[2],
+      },
+      targetQuat: { x: 0, y: 0, z: 0, w: 1 },
       position: {
         x: spec.spawnPos[0],
         y: spec.spawnPos[1],
@@ -292,28 +342,26 @@ export class CompressedSpringSimulation {
   private spawnFlower(state: FlowerBodyState): void {
     const { spec } = state;
 
-    // ALL flowers spawn organically from the center cluster (no 4×6 grid blocks!),
-    // budding near already-spawned flowers so the volume grows continuously outward
-    // from dead-center like popcorn popping inside a closed glass box.
+    // Explosive mitosis spawning: each new flower physically splits OUT of
+    // an existing parent flower, giving the parent an equal-and-opposite
+    // recoil impulse + spin kick and sending a subtle shockwave through neighbors.
     let spawnX = spec.spawnPos[0];
     let spawnY = spec.spawnPos[1];
     let spawnZ = spec.spawnPos[2];
     let dirX = 0;
     let dirY = 1;
     let dirZ = 0;
+    let parentState: FlowerBodyState | null = null;
 
     const clamp = (v: number, lim: number) => Math.max(-lim, Math.min(lim, v));
 
     if (this.spawnedIndices.length > 0) {
       const count = this.spawnedIndices.length;
-      // Early flowers chain directly off recent ones (organic winding stream).
-      // Later flowers spawn near any interior flower — collision pressure pushes
-      // the whole cloud smoothly outward to fill EVERY edge & corner with zero splits.
       const pick =
-        count < 32
+        count < 36
           ? Math.max(0, count - 1 - Math.floor(this.rand() * Math.min(5, count)))
           : Math.floor(this.rand() * count);
-      const parent = this.states[this.spawnedIndices[pick]];
+      parentState = this.states[this.spawnedIndices[pick]];
 
       const angle = this.rand() * Math.PI * 2;
       const zSpread = (this.rand() - 0.5) * 0.9;
@@ -326,17 +374,18 @@ export class CompressedSpringSimulation {
       dirY /= len;
       dirZ /= len;
 
-      const offset = (parent.spec.radius + spec.radius) * 0.45;
+      // Spawn tight right inside the parent so it visibly erupts out of it
+      const offset = parentState.spec.radius * 0.24;
       spawnX = clamp(
-        parent.position.x + dirX * offset,
+        parentState.position.x + dirX * offset,
         this.wallHalfW - spec.radius * 0.85
       );
       spawnY = clamp(
-        parent.position.y + dirY * offset,
+        parentState.position.y + dirY * offset,
         this.wallHalfH - spec.radius * 0.85
       );
       spawnZ = clamp(
-        parent.position.z + dirZ * offset,
+        parentState.position.z + dirZ * offset,
         this.wallHalfD - spec.thickness * 0.75
       );
     }
@@ -355,22 +404,23 @@ export class CompressedSpringSimulation {
     const qz = cx * cy * sz + sx * sy * cz;
     const qw = cx * cy * cz - sx * sy * sz;
 
-    const popBurst = spec.index === 0 ? 0.08 : 2.1 + this.rand() * 1.4;
+    const earlyEnergy = this.spawnedIndices.length < 48 ? 1.35 : 1.0;
+    const popBurst = spec.index === 0 ? 0.08 : (3.9 + this.rand() * 2.4) * earlyEnergy;
     const bodyDesc = RAPIER.RigidBodyDesc.dynamic()
       .setTranslation(spawnX, spawnY, spawnZ)
       .setRotation({ x: qx, y: qy, z: qz, w: qw })
       .setLinvel(
-        spec.index === 0 ? 0 : dirX * popBurst + spec.spawnVel[0] * 0.35,
-        spec.index === 0 ? 0.08 : dirY * popBurst + spec.spawnVel[1] * 0.35,
-        spec.index === 0 ? 0 : dirZ * popBurst * 0.7
+        spec.index === 0 ? 0 : dirX * popBurst + spec.spawnVel[0] * 0.28,
+        spec.index === 0 ? 0.08 : dirY * popBurst + spec.spawnVel[1] * 0.28,
+        spec.index === 0 ? 0 : dirZ * popBurst * 0.72
       )
       .setAngvel({
-        x: spec.spawnAngVel[0],
-        y: spec.spawnAngVel[1],
-        z: spec.spawnAngVel[2],
+        x: spec.spawnAngVel[0] * 1.2,
+        y: spec.spawnAngVel[1] * 1.2,
+        z: spec.spawnAngVel[2] * 1.2,
       })
-      .setLinearDamping(1.35)
-      .setAngularDamping(1.65);
+      .setLinearDamping(1.3)
+      .setAngularDamping(1.55);
 
     const body = this.world.createRigidBody(bodyDesc);
 
@@ -385,16 +435,74 @@ export class CompressedSpringSimulation {
       .setRotation({ x: Math.SQRT1_2, y: 0, z: 0, w: Math.SQRT1_2 })
       .setDensity(1.0)
       .setFriction(0.32)
-      .setRestitution(0.16);
+      .setRestitution(0.18);
 
     this.world.createCollider(colDesc, body);
     state.body = body;
     state.spawned = true;
     state.scale = 0.001;
+    state.targetPos.x = spawnX;
+    state.targetPos.y = spawnY;
+    state.targetPos.z = spawnZ;
+    state.targetQuat.x = qx;
+    state.targetQuat.y = qy;
+    state.targetQuat.z = qz;
+    state.targetQuat.w = qw;
     state.position.x = spawnX;
     state.position.y = spawnY;
     state.position.z = spawnZ;
+    state.quaternion.x = qx;
+    state.quaternion.y = qy;
+    state.quaternion.z = qz;
+    state.quaternion.w = qw;
     this.spawnedIndices.push(spec.index);
+
+    // Equal-and-opposite explosive recoil on the parent flower + visual pop pulse
+    if (parentState && parentState.body) {
+      parentState.lastSplitTime = this.elapsed;
+      const pMass = parentState.body.mass();
+      const recoil = (2.8 + this.rand() * 1.6) * earlyEnergy * pMass;
+      parentState.body.applyImpulse(
+        {
+          x: -dirX * recoil,
+          y: -dirY * recoil,
+          z: -dirZ * recoil * 0.55,
+        },
+        true
+      );
+      parentState.body.applyTorqueImpulse(
+        {
+          x: (this.rand() - 0.5) * 0.85 * pMass,
+          y: (this.rand() - 0.5) * 0.85 * pMass,
+          z: (this.rand() - 0.5) * 0.65 * pMass,
+        },
+        true
+      );
+    }
+
+    // Subtle radial shockwave nudges nearby flowers so each split ripples through the cluster
+    const shockRadius = 1.15;
+    const shockRadiusSq = shockRadius * shockRadius;
+    for (let i = 0; i < this.spawnedIndices.length - 1; i++) {
+      const other = this.states[this.spawnedIndices[i]];
+      if (!other.body || other === parentState) continue;
+      const dx = other.position.x - spawnX;
+      const dy = other.position.y - spawnY;
+      const dz = other.position.z - spawnZ;
+      const dSq = dx * dx + dy * dy + dz * dz;
+      if (dSq > 0.001 && dSq < shockRadiusSq) {
+        const d = Math.sqrt(dSq);
+        const falloff = (1 - d / shockRadius) * 0.85 * earlyEnergy * other.body.mass();
+        other.body.applyImpulse(
+          {
+            x: (dx / d) * falloff,
+            y: (dy / d) * falloff,
+            z: (dz / d) * falloff * 0.45,
+          },
+          true
+        );
+      }
+    }
   }
 
   setPointer(active: boolean, x: number, y: number): void {
@@ -412,14 +520,51 @@ export class CompressedSpringSimulation {
     this.accumulator += dt;
     this.elapsed += dt;
 
+    // Seamless staggered exit transition during the final 1.45s of each cycle:
+    // outer flowers smoothly shrink away inward toward the center while the
+    // lime-green hero flower gently breathes & stays ready for the next loop!
+    const exitStart = this.cycleDuration - 1.45;
+    const inExit = this.elapsed >= exitStart;
+
     // Spawn scheduled flowers
     for (const state of this.states) {
-      if (!state.spawned && this.elapsed >= state.spec.spawnTime) {
+      if (!state.spawned && !inExit && this.elapsed >= state.spec.spawnTime) {
         this.spawnFlower(state);
       }
       if (state.spawned) {
         const age = this.elapsed - state.spec.spawnTime;
-        state.scale = springPopScale(age);
+        const pulse = parentSplitPulse(this.elapsed - state.lastSplitTime);
+        // Subtle alive breathing wave once the brick settles
+        const breath =
+          this.elapsed > 7.8
+            ? 1 + Math.sin(this.elapsed * 2.1 + state.spec.phase) * 0.018
+            : 1;
+        let targetScale = springPopScale(age) * pulse * breath;
+
+        if (inExit && state.spec.index > 0) {
+          const distNorm = Math.min(
+            1,
+            Math.hypot(
+              state.position.x / BRICK_BOUNDS.halfW,
+              state.position.y / BRICK_BOUNDS.halfH
+            ) / 1.35
+          );
+          // Outer edge flowers dissolve first, sweeping smoothly inward
+          const flowerDelay = (1 - distNorm) * 0.58;
+          const localExit = Math.max(
+            0,
+            Math.min(1, (this.elapsed - exitStart - flowerDelay) / 0.72)
+          );
+          const eased = 1 - easeInOutCubic(localExit);
+          targetScale *= eased;
+        }
+
+        // Smooth scale damping prevents harsh jumps between frames
+        const sAlpha = 1 - Math.exp(-24 * dt);
+        state.scale += (targetScale - state.scale) * sAlpha;
+        if (Math.abs(targetScale - state.scale) < 0.002) {
+          state.scale = targetScale;
+        }
       }
     }
 
@@ -433,18 +578,33 @@ export class CompressedSpringSimulation {
       substeps++;
     }
 
-    // Copy transforms into plain JS objects for fast instancing/mesh updates
+    // Smoothly interpolate visual transforms from physics targets (silky 60/120fps motion!)
+    const posAlpha = 1 - Math.exp(-26 * dt);
+    const rotAlpha = 1 - Math.exp(-22 * dt);
     for (const state of this.states) {
       if (!state.body) continue;
       const t = state.body.translation();
       const r = state.body.rotation();
-      state.position.x = t.x;
-      state.position.y = t.y;
-      state.position.z = t.z;
-      state.quaternion.x = r.x;
-      state.quaternion.y = r.y;
-      state.quaternion.z = r.z;
-      state.quaternion.w = r.w;
+      state.targetPos.x = t.x;
+      state.targetPos.y = t.y;
+      state.targetPos.z = t.z;
+      state.targetQuat.x = r.x;
+      state.targetQuat.y = r.y;
+      state.targetQuat.z = r.z;
+      state.targetQuat.w = r.w;
+
+      // Gently pull the starter lime-green hero flower back toward center during exit transition
+      const goalX =
+        inExit && state.spec.index === 0 ? 0 : state.targetPos.x;
+      const goalY =
+        inExit && state.spec.index === 0 ? 0.05 : state.targetPos.y;
+      const goalZ =
+        inExit && state.spec.index === 0 ? 0.12 : state.targetPos.z;
+
+      state.position.x += (goalX - state.position.x) * posAlpha;
+      state.position.y += (goalY - state.position.y) * posAlpha;
+      state.position.z += (goalZ - state.position.z) * posAlpha;
+      smoothSlerpQuat(state.quaternion, state.targetQuat, rotAlpha);
     }
   }
 
